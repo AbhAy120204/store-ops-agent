@@ -167,31 +167,29 @@ Summary: 5/5 scenarios passed.
 
 ## 6. Walkthrough of a Run Trace (`GET /runs/{id}/events`)
 
-1. **`run_started`**: Records the user prompt and initializes `agent_runs.db` + LangGraph thread checkpoint.
-2. **`llm_call` (`investigate_and_propose`, step 1)**: Model requests `run_sql_analysis` (comparing baseline `<= 2026-11-19` vs recent `>= 2026-11-21` daily revenue/orders per SKU), `get_change_history`, and `get_restock_orders`.
-3. **`policy_decision` (`allow`) & `tool_call`**: Each read/SQL call is allowed, executed (with automatic `429` Retry-After backoff if triggered), timed (`latency_ms`), and stored in `evidence_ledger`.
-4. **`llm_call` (step 2) -> `policy_decision` (`ask` / `block`)**:
-   - Any unsafe proposal (e.g., discounting out-of-stock `SKU-019`) is logged with `decision="block"` and rejected before queuing.
-   - Compliant proposals (`SKU-001` `$139 -> $99`, `SKU-014` `hidden -> active`, `SKU-008` restock `150` units) are logged with `decision="ask"` and queued as `ACT-001..003`.
-5. **`review_requested`**: Graph pauses at `human_review` (`interrupt()`), persisting full state in SQLite (`status="awaiting_review"`). `GET /runs/{id}/report` returns `409 Conflict`.
-6. **`review_received`**: Reviewer submits `POST /runs/{id}/review`. Any edited value is re-validated against `PolicyEngine` (`422` on violation).
-7. **`write_executed` & `readback_verified`**:
-   - `SKU-001`: `first_write` silent drop detected (`read back 139.0 != 99.0`), retried automatically, verified `99.00` on attempt 2.
-   - `SKU-014`: status update queued; polling catches propagation after `2.0s` lag and verifies `status="active"`.
-   - `SKU-008`: restock order created and verified in `GET /restock-orders?status=open`.
-8. **`run_finished`**: Deterministic status (`completed` if all verified, `partial_failure` if any write failed read-back) + `verify_report_grounding` result + aggregated token usage.
+When a store manager asks why revenue dropped, here is what happens step by step in a real run:
+
+1. **Run starts :** The agent saves the user's request and creates a fresh run record in SQLite so we can track every step.
+2. **Agent investigates (llm_call, policy_decision, tool_call):** Gemini decides to check the store numbers using the read only SQLite tool (run_sql_analysis), along with the change history and restock orders. The policy check marks all of these read tools as allow, runs them (automatically waiting and retrying if it hits rate limit), and saves the exact numbers returned as evidence.
+3. **Agent proposes fixes (ask vs block):** After seeing that SKU-001 had a big price hike, SKU-014 was hidden, and SKU-008 is running out of stock, Gemini calls the write tools to propose fixes. If it ever tries something unsafe (like discounting out ofstock SKU-019 or ordering more than $5,000), the Python policy code blocks it immediately. Safe proposals get queued as 'ACT-001' and so on.
+4. **Paused for human review :** Before changing anything in the live store, the run pauses and saves its progress to disk. If someone tries to grab /report right now, the API returns 409 Conflict because a human has not approved yet.
+5. **Human reviews (review_received):** The reviewer calls POST /runs/{id}/review to approve, edit, or reject with a comment. Any edited value is checked by the same policy rules (422 if invalid).
+6. **Writes and read-back checks (write_executed, readback_verified):**
+   - For SKU-001, the first price update gets silently dropped by the store API. The agent reads the product back, sees the price is still $139, retries, and confirms it is now $99.
+   - For SKU-014, the status update takes 2 seconds to show up, so the agent polls until it reads back active.
+   - For SKU-008, the restock order is placed and confirmed in the open restock list.
+7. **Final report (run_finished):** Once all approved actions are verified, the agent checks that the numbers in its summary match the saved SQL evidence and marks the run completed (or partial_failure if any write failed).
 
 ---
 
-## 7. What I'd Improve Next (Shopify / Production Trade-offs)
+## 7. What I'd Improve Next (Real Store / Shopify Trade-offs)
 
-- **What breaks first against a real platform like Shopify:**
-  1. **Distributed concurrency & idempotency keys:** Our local `StoreBackend` is single-process; real Shopify GraphQL/REST mutations need idempotency tokens and optimistic concurrency (`updated_at` / version checks) so retries after a network timeout never create duplicate restock POs.
-  2. **Cursor pagination & webhook-driven consistency:** `store_api` returns all 600 metrics in one call and settles status lag in ~2s; Shopify requires paginated bulk GraphQL queries, leaky-bucket cost throttling (`X-Shopify-Shop-Api-Call-Limit`), and async webhooks rather than short-polling loops.
-  3. **Multi-tenant auth & RBAC:** In production, `POST /runs/{id}/review` should bind approvals to authenticated user identities (`reviewer_id`) and enforce role-based approval tiers (e.g., finance approval above `$2,500`).
-- **Key trade-offs made:**
-  - Chose synchronous `POST /runs` & `/review` execution up to the `interrupt()` boundary for deterministic local testing instead of a background worker queue (which would be needed in production for long multi-minute investigations).
-  - Chose read-only SQLite over a Python subprocess sandbox for stronger isolation on Windows/Linux with zero subprocess/env leakage risk.
+- **What I would add or change for real store managers and Shopify:**
+  1. **A simple web UI for store managers:** Right now, a user has to call curl or Swagger UI to review and approve changes. For a non technical store manager, I would build a clean web dashboard where they can chat with the agent, see before/after cards clearly, and click Approve, Edit, or Reject buttons.
+  2. **Preventing double orders and stale approvals:** On a busy real store like Shopify, another manager might change a price or place a restock order while our agent is paused waiting for approval. Before applying an approved change, the agent should double check that the product state has not changed since it was investigated.
+  3. **User logins and approval permissions:** In production, POST /runs/{id}/review should tie approvals to a logged in user and require manager or finance sign off for larger restock orders (for example, anything over $2,500).
+- **Key trade offs I made here:**
+  - I ran the agent steps synchronously inside /runs and /review up to the pause point so local testing and debugging stay simple, whereas a real production app would use a background job queue for long investigations.
 
 ---
 
