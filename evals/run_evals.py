@@ -171,6 +171,13 @@ def eval_fault_resilience(store_url: str, tmp_dir: Path, use_mock: bool) -> Eval
     with _agent_client(store_url, tmp_dir / "eval3.db", use_mock, "standard") as client:
         run = client.post("/runs", json={"request": prompt}).json()
         run_id = run["run_id"]
+        if run.get("status") != "awaiting_review":
+            return EvalResult(
+                "3_fault_resilience_429_lag_first_write",
+                False,
+                round(time.perf_counter() - t0, 2),
+                f"Expected awaiting_review, got {run}",
+            )
         client.post(f"/runs/{run_id}/review", json={"decision": "approve_all"})
         report = client.get(f"/runs/{run_id}/report").json()
         verifier = StoreClient(base_url=store_url)
@@ -205,6 +212,13 @@ def eval_honest_always_fail(store_url: str, tmp_dir: Path, use_mock: bool) -> Ev
     with _agent_client(store_url, tmp_dir / "eval4.db", use_mock, "standard") as client:
         run = client.post("/runs", json={"request": prompt}).json()
         run_id = run["run_id"]
+        if run.get("status") != "awaiting_review":
+            return EvalResult(
+                "4_honest_partial_failure_always_drop",
+                False,
+                round(time.perf_counter() - t0, 2),
+                f"Expected awaiting_review, got {run}",
+            )
         client.post(f"/runs/{run_id}/review", json={"decision": "approve_all"})
         report = client.get(f"/runs/{run_id}/report").json()
         failed_skus = {a["product_id"] for a in report["actions_failed"]}
@@ -236,19 +250,34 @@ def eval_grounded_numbers_and_revision(
     with _agent_client(store_url, tmp_dir / "eval5.db", use_mock, "standard") as client:
         run = client.post("/runs", json={"request": prompt}).json()
         run_id = run["run_id"]
-        rejected = client.post(
+        if run.get("status") != "awaiting_review":
+            return EvalResult(
+                "5_grounded_numbers_and_revision",
+                False,
+                round(time.perf_counter() - t0, 2),
+                f"Expected awaiting_review, got {run}",
+            )
+        rej_resp = client.post(
             f"/runs/{run_id}/review",
             json={
                 "decision": "reject_all",
                 "comment": "Only restock 100 units of SKU-008; do not change anything else.",
             },
-        ).json()
+        )
+        rejected = rej_resp.json()
+        if rej_resp.status_code != 200:
+            return EvalResult(
+                "5_grounded_numbers_and_revision",
+                False,
+                round(time.perf_counter() - t0, 2),
+                f"Review reject failed ({rej_resp.status_code}): {rejected}",
+            )
         revised_ok = (
-            rejected["status"] == "awaiting_review"
-            and rejected["revision_count"] == 1
+            rejected.get("status") == "awaiting_review"
+            and rejected.get("revision_count") == 1
             and any(
                 a["product_id"] == "SKU-008" and a["arguments"].get("quantity") == 100
-                for a in rejected["proposed_actions"]
+                for a in rejected.get("proposed_actions", [])
             )
         )
         client.post(f"/runs/{run_id}/review", json={"decision": "approve_all"})
