@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agent_ops.constants import SQLITE_BUSY_TIMEOUT_MS
 from agent_ops.models import (
     FinalReport,
     ProposedAction,
@@ -22,16 +23,22 @@ def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def open_wal_sqlite(db_path: str | Path) -> sqlite3.Connection:
+    """Open a thread-safe SQLite connection in WAL mode for concurrent API/graph access."""
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    return conn
+
+
 class RunStore:
     """Durable SQLite store for run state, ordered trace events, and evidence ledger."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn = open_wal_sqlite(self.db_path)
         self._init_schema()
 
     def close(self) -> None:

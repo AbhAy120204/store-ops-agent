@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -10,13 +9,14 @@ from langgraph.types import Command, interrupt
 
 from agent_ops.analysis import StoreAnalysisSandbox
 from agent_ops.config import AgentSettings
+from agent_ops.constants import TRACE_TEXT_PREVIEW_CHARS
 from agent_ops.grounding import verify_report_grounding
-from agent_ops.llm import LLMProvider
+from agent_ops.llm import LLMProvider, LLMResponse
 from agent_ops.models import FinalReport, ProposedAction, ReviewRequest
-from agent_ops.persistence import RunStore
+from agent_ops.persistence import RunStore, open_wal_sqlite
 from agent_ops.policy import PolicyEngine
 from agent_ops.prompts import SYSTEM_PROMPT, parse_diagnosis_output
-from agent_ops.store_client import StoreApiError, StoreClient
+from agent_ops.store_client import StoreClient
 from agent_ops.tools import TOOL_SPECS, ToolDispatcher
 
 
@@ -53,9 +53,7 @@ class StoreOpsGraphRunner:
             max_restock_total_usd=settings.max_restock_total_usd,
         )
         self.dispatcher = ToolDispatcher(store_client, self.policy, run_store)
-        self._ckpt_conn = sqlite3.connect(str(settings.db_path), check_same_thread=False)
-        self._ckpt_conn.execute("PRAGMA journal_mode=WAL")
-        self._ckpt_conn.execute("PRAGMA busy_timeout=5000")
+        self._ckpt_conn = open_wal_sqlite(settings.db_path)
         self._checkpointer = SqliteSaver(self._ckpt_conn)
         self.graph = self._build_graph()
 
@@ -126,21 +124,7 @@ class StoreOpsGraphRunner:
         try:
             for step in range(self.settings.max_investigation_steps):
                 llm_resp = self.llm.generate_step(SYSTEM_PROMPT, messages, TOOL_SPECS)
-                self.run_store.append_event(
-                    run_id,
-                    "llm_call",
-                    "investigate_and_propose",
-                    {
-                        "step": step + 1,
-                        "text_preview": llm_resp.text[:300],
-                        "tool_calls": [tc.name for tc in llm_resp.tool_calls],
-                    },
-                    {
-                        "latency_ms": llm_resp.latency_ms,
-                        "input_tokens": llm_resp.input_tokens,
-                        "output_tokens": llm_resp.output_tokens,
-                    },
-                )
+                self._record_llm_step(run_id, step + 1, llm_resp)
                 messages.append(
                     {
                         "role": "assistant",
@@ -161,19 +145,11 @@ class StoreOpsGraphRunner:
                         run_id, tc.name, tc.arguments, sandbox, proposed, blocked
                     )
                     messages.append({"role": "tool", "name": tc.name, "result": tool_result})
+
+            # If the step cap was reached on a tool turn, request one final text summary.
             if not final_text:
                 final_resp = self.llm.generate_step(SYSTEM_PROMPT, messages, ())
-                self.run_store.append_event(
-                    run_id,
-                    "llm_call",
-                    "investigate_and_propose",
-                    {"step": "final_summary", "text_preview": final_resp.text[:300]},
-                    {
-                        "latency_ms": final_resp.latency_ms,
-                        "input_tokens": final_resp.input_tokens,
-                        "output_tokens": final_resp.output_tokens,
-                    },
-                )
+                self._record_llm_step(run_id, "final_summary", final_resp)
                 final_text = final_resp.text
         finally:
             sandbox.close()
@@ -189,6 +165,23 @@ class StoreOpsGraphRunner:
             "blocked_attempts": blocked,
             "needs_revision": False,
         }
+
+    def _record_llm_step(self, run_id: str, step: int | str, resp: LLMResponse) -> None:
+        self.run_store.append_event(
+            run_id,
+            "llm_call",
+            "investigate_and_propose",
+            {
+                "step": step,
+                "text_preview": resp.text[:TRACE_TEXT_PREVIEW_CHARS],
+                "tool_calls": [tc.name for tc in resp.tool_calls],
+            },
+            {
+                "latency_ms": resp.latency_ms,
+                "input_tokens": resp.input_tokens,
+                "output_tokens": resp.output_tokens,
+            },
+        )
 
     def _handle_tool_call(
         self,
@@ -295,7 +288,7 @@ class StoreOpsGraphRunner:
             return None
         if item.decision == "edit":
             merged = {**act.arguments, **(item.edited_arguments or {})}
-            product = self._safe_get_product(act.product_id)
+            product = self.store_client.get_product_or_none(act.product_id)
             policy_res = self.policy.evaluate(act.tool_name, merged, product=product)
             if policy_res.decision == "block":
                 act.approval_status = "blocked"
@@ -310,12 +303,6 @@ class StoreOpsGraphRunner:
             act.approval_status = "rejected"
             return f"{act.id}: {item.comment or 'Rejected'}"
         return None
-
-    def _safe_get_product(self, product_id: str) -> dict[str, Any] | None:
-        try:
-            return self.store_client.get_product(product_id)
-        except StoreApiError:
-            return None
 
     def _node_execute_and_verify(self, state: AgentGraphState) -> dict[str, Any]:
         run_id = state["run_id"]

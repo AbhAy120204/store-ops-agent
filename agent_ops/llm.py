@@ -9,6 +9,14 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from agent_ops.constants import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_BASE_BACKOFF_SECONDS,
+    GEMINI_MAX_BACKOFF_SECONDS,
+    GEMINI_MAX_RETRIES,
+    GEMINI_RETRYABLE_STATUS_CODES,
+    GEMINI_TEMPERATURE,
+)
 from agent_ops.tools import ToolSpec
 
 
@@ -43,7 +51,7 @@ class LLMProvider(Protocol):
 class GeminiProvider:
     """Google Gemini implementation using the official google-genai SDK."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiProvider.")
         self._client = genai.Client(api_key=api_key)
@@ -66,7 +74,7 @@ class GeminiProvider:
         contents = _to_gemini_contents(messages)
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=0.1,
+            temperature=GEMINI_TEMPERATURE,
             tools=[types.Tool(function_declarations=declarations)] if declarations else None,
         )
 
@@ -110,7 +118,7 @@ class GeminiProvider:
         self,
         contents: list[types.Content],
         config: types.GenerateContentConfig,
-        max_retries: int = 3,
+        max_retries: int = GEMINI_MAX_RETRIES,
     ) -> types.GenerateContentResponse:
         for attempt in range(max_retries + 1):
             try:
@@ -120,8 +128,11 @@ class GeminiProvider:
                     config=config,
                 )
             except genai_errors.APIError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
-                    time.sleep(min(1.5 * (2**attempt), 8.0))
+                if exc.code in GEMINI_RETRYABLE_STATUS_CODES and attempt < max_retries:
+                    backoff = min(
+                        GEMINI_BASE_BACKOFF_SECONDS * (2**attempt), GEMINI_MAX_BACKOFF_SECONDS
+                    )
+                    time.sleep(backoff)
                     continue
                 raise
         raise RuntimeError("Exhausted Gemini retries.")

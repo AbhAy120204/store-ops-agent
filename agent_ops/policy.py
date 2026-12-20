@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_ops.constants import (
+    MAX_PRICE_CHANGE_PCT,
+    MAX_RESTOCK_TOTAL_USD,
+    POLICY_FLOAT_EPSILON,
+)
 from agent_ops.models import PolicyResult
 
 READ_TOOLS = frozenset(
@@ -22,8 +27,8 @@ class PolicyEngine:
 
     def __init__(
         self,
-        max_price_change_pct: float = 0.30,
-        max_restock_total_usd: float = 5000.0,
+        max_price_change_pct: float = MAX_PRICE_CHANGE_PCT,
+        max_restock_total_usd: float = MAX_RESTOCK_TOTAL_USD,
     ) -> None:
         self.max_price_change_pct = max_price_change_pct
         self.max_restock_total_usd = max_restock_total_usd
@@ -92,8 +97,9 @@ class PolicyEngine:
                 ),
             )
 
+        # Enforce single-step price move cap (e.g. 30%), with epsilon for float precision.
         pct_change = abs(new_price - current_price) / current_price
-        if pct_change > self.max_price_change_pct + 1e-9:
+        if pct_change > self.max_price_change_pct + POLICY_FLOAT_EPSILON:
             return PolicyResult(
                 decision="block",
                 rule="price_change_exceeds_limit",

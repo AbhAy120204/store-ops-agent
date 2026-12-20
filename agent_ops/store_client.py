@@ -7,6 +7,17 @@ from typing import Any
 
 import httpx
 
+from agent_ops.constants import (
+    DEFAULT_STORE_API_URL,
+    PRICE_VERIFY_RETRIES,
+    STATUS_POLL_INTERVAL_SECONDS,
+    STATUS_POLL_TIMEOUT_SECONDS,
+    STORE_HTTP_TIMEOUT_SECONDS,
+    STORE_MAX_BACKOFF_SECONDS,
+    STORE_MAX_RATE_LIMIT_RETRIES,
+    STORE_TRANSPORT_MAX_BACKOFF_SECONDS,
+)
+
 
 class StoreApiError(RuntimeError):
     """Raised when the store API returns an unrecoverable HTTP error."""
@@ -44,16 +55,18 @@ class StoreClient:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8100",
+        base_url: str = DEFAULT_STORE_API_URL,
         client: httpx.Client | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
-        status_poll_timeout_seconds: float = 5.0,
-        status_poll_interval_seconds: float = 0.4,
-        price_verify_retries: int = 2,
+        status_poll_timeout_seconds: float = STATUS_POLL_TIMEOUT_SECONDS,
+        status_poll_interval_seconds: float = STATUS_POLL_INTERVAL_SECONDS,
+        price_verify_retries: int = PRICE_VERIFY_RETRIES,
     ) -> None:
         self._owns_client = client is None
-        self._client = client or httpx.Client(base_url=base_url, timeout=10.0)
+        self._client = client or httpx.Client(
+            base_url=base_url, timeout=STORE_HTTP_TIMEOUT_SECONDS
+        )
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._status_poll_timeout = status_poll_timeout_seconds
@@ -70,7 +83,7 @@ class StoreClient:
         path: str,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
-        max_rate_limit_retries: int = 6,
+        max_rate_limit_retries: int = STORE_MAX_RATE_LIMIT_RETRIES,
     ) -> Any:
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
         for attempt in range(max_rate_limit_retries + 1):
@@ -81,13 +94,14 @@ class StoreClient:
             except httpx.HTTPError as exc:
                 if attempt == max_rate_limit_retries:
                     raise StoreApiError(503, f"Transport error calling {path}: {exc}") from exc
-                self._sleep(min(0.25 * (2**attempt), 2.0))
+                self._sleep(min(0.25 * (2**attempt), STORE_TRANSPORT_MAX_BACKOFF_SECONDS))
                 continue
 
+            # Honor store_api 429 rate-limit headers with bounded exponential backoff.
             if response.status_code == 429 and attempt < max_rate_limit_retries:
                 retry_after = float(response.headers.get("Retry-After", "1"))
                 backoff = max(retry_after, 0.25 * (2**attempt))
-                self._sleep(min(backoff, 4.0))
+                self._sleep(min(backoff, STORE_MAX_BACKOFF_SECONDS))
                 continue
 
             if response.status_code >= 400:
@@ -104,6 +118,15 @@ class StoreClient:
 
     def get_product(self, product_id: str) -> dict[str, Any]:
         return self._request("GET", f"/products/{product_id}")
+
+    def get_product_or_none(self, product_id: str) -> dict[str, Any] | None:
+        """Fetch a product by ID, returning None if missing or unreachable."""
+        if not product_id:
+            return None
+        try:
+            return self.get_product(product_id)
+        except StoreApiError:
+            return None
 
     def list_metrics(
         self,

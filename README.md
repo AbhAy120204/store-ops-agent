@@ -4,6 +4,8 @@ A LangGraph + Google Gemini + Read-Only SQLite agent for diagnosing e-commerce s
 
 Built for the **Express Analytics — AI Engineer (Agentic Systems)** take-home assignment (`ASSIGNMENT.md`).
 
+**Demo Walkthrough (Loom):** https://www.loom.com/share/ce72521b22064528aa0e86a82d54fae5
+
 ---
 
 ## 1. Architecture Overview (Deterministic Code vs. Model)

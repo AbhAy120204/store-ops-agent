@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -104,11 +104,9 @@ def _register_run_lifecycle_routes(app: FastAPI) -> None:
         runner: StoreOpsGraphRunner = app.state.runner
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         run_store.create_run(run_id, body.request)
-        try:
-            runner.start_run(run_id, body.request)
-        except (StoreApiError, ValueError, RuntimeError, OSError) as exc:
-            run_store.append_event(run_id, "error", "api", {"error": str(exc)})
-            run_store.update_run_status(run_id, "failed", "finished", error=str(exc))
+        _run_with_error_capture(
+            run_store, run_id, "api", lambda: runner.start_run(run_id, body.request)
+        )
 
         summary = run_store.get_run(run_id)
         if summary is None:
@@ -147,11 +145,9 @@ def _register_review_and_report_routes(app: FastAPI) -> None:
             )
 
         _validate_review_edits(app, run_id, summary.proposed_actions, body)
-        try:
-            runner.resume_review(run_id, body)
-        except (StoreApiError, ValueError, RuntimeError, OSError) as exc:
-            run_store.append_event(run_id, "error", "api_review", {"error": str(exc)})
-            run_store.update_run_status(run_id, "failed", "finished", error=str(exc))
+        _run_with_error_capture(
+            run_store, run_id, "api_review", lambda: runner.resume_review(run_id, body)
+        )
 
         updated = run_store.get_run(run_id)
         if updated is None:
@@ -194,10 +190,7 @@ def _validate_review_edits(
         if decision.decision != "edit":
             continue
         merged = {**action.arguments, **(decision.edited_arguments or {})}
-        try:
-            product = client.get_product(action.product_id)
-        except StoreApiError:
-            product = None
+        product = client.get_product_or_none(action.product_id)
         policy_res = policy.evaluate(action.tool_name, merged, product=product)
         run_store.append_event(
             run_id,
@@ -207,6 +200,20 @@ def _validate_review_edits(
         )
         if policy_res.decision == "block":
             raise HTTPException(status_code=422, detail=policy_res.reason)
+
+
+def _run_with_error_capture(
+    run_store: RunStore,
+    run_id: str,
+    node: str,
+    fn: Callable[[], None],
+) -> None:
+    """Execute a graph step and persist clean failure state if an expected runtime error occurs."""
+    try:
+        fn()
+    except (StoreApiError, ValueError, RuntimeError, OSError) as exc:
+        run_store.append_event(run_id, "error", node, {"error": str(exc)})
+        run_store.update_run_status(run_id, "failed", "finished", error=str(exc))
 
 
 def run() -> None:

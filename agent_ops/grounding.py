@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from agent_ops.constants import GROUNDING_FLOAT_TOLERANCE, GROUNDING_TRIVIAL_NUMBERS
+
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_-])\$?-?\d+(?:,\d{3})*(?:\.\d+)?%?")
 
 
@@ -48,7 +50,10 @@ def _matches_evidence(val: float, evidence_nums: set[float]) -> bool:
     if any(c in evidence_nums for c in candidates):
         return True
     # Allow slight rounding drift (e.g. 21.4% vs 21.43%) against nearby evidence values.
-    return any(abs(ev - val) <= 0.15 or abs(ev - abs_val) <= 0.15 for ev in evidence_nums)
+    return any(
+        abs(ev - val) <= GROUNDING_FLOAT_TOLERANCE or abs(ev - abs_val) <= GROUNDING_FLOAT_TOLERANCE
+        for ev in evidence_nums
+    )
 
 
 def verify_report_grounding(
@@ -63,9 +68,6 @@ def verify_report_grounding(
     for obj in extra_verified_objects or []:
         _collect_evidence_numbers(obj, evidence_nums)
 
-    # Trivial structural numbers (e.g. SKU list indices 1-3, 0, or policy limits 30%, 5000).
-    trivial_nums = {0.0, 1.0, 2.0, 3.0, 30.0, 5000.0}
-
     checked: list[float] = []
     unmatched: list[float] = []
     for text in texts:
@@ -74,7 +76,7 @@ def verify_report_grounding(
             if parsed is None:
                 continue
             checked.append(parsed)
-            if parsed in trivial_nums or _matches_evidence(parsed, evidence_nums):
+            if parsed in GROUNDING_TRIVIAL_NUMBERS or _matches_evidence(parsed, evidence_nums):
                 continue
             unmatched.append(parsed)
 

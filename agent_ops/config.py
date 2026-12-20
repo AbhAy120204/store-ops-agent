@@ -6,6 +6,20 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from agent_ops.constants import (
+    DEFAULT_AGENT_API_PORT,
+    DEFAULT_DB_PATH,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_STORE_API_URL,
+    MAX_INVESTIGATION_STEPS,
+    MAX_PRICE_CHANGE_PCT,
+    MAX_RESTOCK_TOTAL_USD,
+    MAX_REVISION_LOOPS,
+    PRICE_VERIFY_RETRIES,
+    STATUS_POLL_INTERVAL_SECONDS,
+    STATUS_POLL_TIMEOUT_SECONDS,
+)
+
 load_dotenv()
 
 
@@ -18,24 +32,24 @@ class AgentSettings:
     store_api_url: str
     agent_api_port: int
     db_path: Path
-    max_investigation_steps: int = 16
-    max_revision_loops: int = 3
-    status_poll_timeout_seconds: float = 5.0
-    status_poll_interval_seconds: float = 0.4
-    price_verify_retries: int = 2
-    max_restock_total_usd: float = 5000.0
-    max_price_change_pct: float = 0.30
+    max_investigation_steps: int = MAX_INVESTIGATION_STEPS
+    max_revision_loops: int = MAX_REVISION_LOOPS
+    status_poll_timeout_seconds: float = STATUS_POLL_TIMEOUT_SECONDS
+    status_poll_interval_seconds: float = STATUS_POLL_INTERVAL_SECONDS
+    price_verify_retries: int = PRICE_VERIFY_RETRIES
+    max_restock_total_usd: float = MAX_RESTOCK_TOTAL_USD
+    max_price_change_pct: float = MAX_PRICE_CHANGE_PCT
 
     @classmethod
     def from_env(cls, db_path: str | Path | None = None) -> AgentSettings:
         """Load configuration from environment variables and .env."""
         resolved_db = Path(
-            db_path if db_path is not None else os.environ.get("AGENT_DB_PATH", "agent_runs.db")
+            db_path if db_path is not None else os.environ.get("AGENT_DB_PATH", DEFAULT_DB_PATH)
         )
         return cls(
             gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip(),
-            store_api_url=os.environ.get("STORE_API_URL", "http://127.0.0.1:8100").rstrip("/"),
-            agent_api_port=int(os.environ.get("AGENT_API_PORT", "8200")),
+            gemini_model=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip(),
+            store_api_url=os.environ.get("STORE_API_URL", DEFAULT_STORE_API_URL).rstrip("/"),
+            agent_api_port=int(os.environ.get("AGENT_API_PORT", str(DEFAULT_AGENT_API_PORT))),
             db_path=resolved_db,
         )

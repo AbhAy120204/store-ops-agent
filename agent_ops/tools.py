@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from agent_ops.analysis import SCHEMA_DESCRIPTION, StoreAnalysisSandbox
+from agent_ops.constants import TRACE_LIST_SAMPLE_COUNT, TRACE_ROWS_PREVIEW_COUNT
 from agent_ops.models import PolicyResult
 from agent_ops.persistence import RunStore
 from agent_ops.policy import READ_TOOLS, PolicyEngine
@@ -242,14 +243,8 @@ class ToolDispatcher:
         tool_name: str,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        product_id = str(args.get("product_id", ""))
-        product: dict[str, Any] | None = None
-        if product_id:
-            try:
-                product = self.store_client.get_product(product_id)
-            except StoreApiError:
-                product = None
-
+        # Fetch live product state so deterministic policy rules validate against real cost/stock.
+        product = self.store_client.get_product_or_none(str(args.get("product_id", "")))
         policy_res: PolicyResult = self.policy.evaluate(tool_name, args, product=product)
         self.run_store.append_event(
             run_id,
@@ -258,16 +253,8 @@ class ToolDispatcher:
             {"tool": tool_name, "arguments": args, **policy_res.model_dump()},
         )
         if policy_res.decision == "block":
-            return {
-                "status": "blocked",
-                "policy": policy_res.model_dump(),
-                "product": product,
-            }
-        return {
-            "status": "requires_approval",
-            "policy": policy_res.model_dump(),
-            "product": product,
-        }
+            return {"status": "blocked", "policy": policy_res.model_dump(), "product": product}
+        return {"status": "requires_approval", "policy": policy_res.model_dump(), "product": product}
 
     def execute_approved_write(
         self,
@@ -341,14 +328,14 @@ class ToolDispatcher:
 
 def _summarize_tool_result(tool_name: str, result: Any) -> Any:
     if isinstance(result, list):
-        return {"count": len(result), "sample": result[:2]}
+        return {"count": len(result), "sample": result[:TRACE_LIST_SAMPLE_COUNT]}
     if tool_name == "run_sql_analysis" and isinstance(result, dict):
         rows = result.get("rows", [])
         return {
             "ok": result.get("ok"),
             "row_count": result.get("row_count"),
             "truncated": result.get("truncated"),
-            "rows_preview": rows[:5],
+            "rows_preview": rows[:TRACE_ROWS_PREVIEW_COUNT],
             "error": result.get("error"),
         }
     return result

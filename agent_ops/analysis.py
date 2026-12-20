@@ -4,6 +4,11 @@ import sqlite3
 import time
 from typing import Any
 
+from agent_ops.constants import (
+    SQL_MAX_ROWS,
+    SQL_PROGRESS_HANDLER_STEPS,
+    SQL_QUERY_TIMEOUT_SECONDS,
+)
 from agent_ops.store_client import StoreClient
 
 _ALLOWED_SQL_ACTIONS = frozenset(
@@ -45,14 +50,15 @@ class StoreAnalysisSandbox:
         metrics: list[dict[str, Any]],
         change_history: list[dict[str, Any]],
         restock_orders: list[dict[str, Any]],
-        query_timeout_seconds: float = 1.5,
-        max_rows: int = 200,
+        query_timeout_seconds: float = SQL_QUERY_TIMEOUT_SECONDS,
+        max_rows: int = SQL_MAX_ROWS,
     ) -> None:
         self._timeout = query_timeout_seconds
         self._max_rows = max_rows
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._load_snapshot(products, metrics, change_history, restock_orders)
+        # Lock the connection to read-only after loading the snapshot.
         self._conn.execute("PRAGMA query_only = ON")
         self._conn.set_authorizer(_read_only_authorizer)
 
@@ -60,8 +66,8 @@ class StoreAnalysisSandbox:
     def from_store_client(
         cls,
         client: StoreClient,
-        query_timeout_seconds: float = 1.5,
-        max_rows: int = 200,
+        query_timeout_seconds: float = SQL_QUERY_TIMEOUT_SECONDS,
+        max_rows: int = SQL_MAX_ROWS,
     ) -> StoreAnalysisSandbox:
         """Fetch current store data and materialize a read-only SQLite snapshot."""
         return cls(
@@ -173,8 +179,11 @@ class StoreAnalysisSandbox:
                 "error": f"Only read-only SELECT or WITH queries are permitted (got {head}).",
             }
 
+        # Abort runaway queries (e.g. cartesian joins) once the wall-clock deadline expires.
         deadline = time.monotonic() + self._timeout
-        self._conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 5000)
+        self._conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0, SQL_PROGRESS_HANDLER_STEPS
+        )
         try:
             cursor = self._conn.execute(stripped)
             raw_rows = cursor.fetchmany(self._max_rows + 1)
